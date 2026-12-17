@@ -5,6 +5,7 @@ WINDRES ?= windres
 BUILD   := build
 TARGET  := $(BUILD)/WinToolboxLite.exe
 RES_OBJ := $(BUILD)/app.res.o
+INI     := $(BUILD)/tools.ini
 
 SRCS := \
 	src/main.c \
@@ -12,7 +13,7 @@ SRCS := \
 	src/core/panel.c \
 	src/core/runner.c \
 	src/core/update.c \
-	src/tools/registry.c
+	src/core/config.c
 
 HEADERS := $(shell find src -name '*.h')
 
@@ -23,7 +24,7 @@ LIBS    := -lshell32 -lole32 -luser32 -lgdi32 -lshlwapi -lcomctl32 -ladvapi32 -l
 
 .PHONY: all clean
 
-all: $(TARGET)
+all: $(TARGET) $(INI)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -33,6 +34,10 @@ $(RES_OBJ): res/app.rc res/app.manifest assets/icon.ico src/resource.h src/versi
 
 $(TARGET): $(SRCS) $(HEADERS) $(RES_OBJ) | $(BUILD)
 	$(CC) $(CFLAGS) $(SRCS) $(RES_OBJ) $(LDFLAGS) $(LIBS) -o $@
+
+# The tool list is read from tools.ini next to the exe, so the build folder gets a copy.
+$(INI): tools.ini | $(BUILD)
+	cp tools.ini $@
 
 clean:
 	rm -rf $(BUILD)

@@ -127,8 +127,8 @@ static BOOL AssetMatches(const wchar_t *name, const wchar_t *assetName,
                          const wchar_t *prefix, const wchar_t *suffix)
 {
     size_t n = wcslen(name);
-    if (assetName) return _wcsicmp(name, assetName) == 0;
-    if (!prefix || !suffix) return FALSE;
+    if (assetName && assetName[0]) return _wcsicmp(name, assetName) == 0;
+    if (!prefix || !suffix || !prefix[0] || !suffix[0]) return FALSE;
     if (wcsncmp(name, prefix, wcslen(prefix)) != 0) return FALSE;
     if (n < wcslen(prefix) + wcslen(suffix)) return FALSE;
     return wcscmp(name + n - wcslen(suffix), suffix) == 0;

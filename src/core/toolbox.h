@@ -13,8 +13,6 @@
 #define TOOLBOX_NAME         L"WinToolboxLite"
 #define TOOLBOX_MUTEX        L"WinToolboxLite_SingleInstance"
 #define TOOLBOX_HOST_CLASS   L"WinToolboxLiteHost"
-#define TOOLBOX_REPO         L"yszln/WinToolboxLite"
-#define TOOLBOX_SELF_ASSET   L"WinToolboxLite.exe"
 #define WM_TOOLBOX_SHOWPANEL (WM_APP + 2)   /* posted to the first instance by a second launch */
 
 /* Lifecycle, called from wWinMain. */

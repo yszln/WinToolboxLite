@@ -16,7 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check tag matches APP_VERSION
+      - name: Read version and check the tag
+        id: ver
         shell: pwsh
         run: |
           $m = Select-String -Path src/version.h -Pattern '#define\s+APP_VERSION\s+"([^"]+)"'
@@ -26,7 +27,7 @@ jobs:
             $tag = $env:GITHUB_REF_NAME.TrimStart('v')
             if ($tag -ne $v) { throw "Tag v$tag does not match APP_VERSION $v in src/version.h" }
           }
-          Write-Host "APP_VERSION=$v"
+          "version=$v" >> $env:GITHUB_OUTPUT
 
       - uses: msys2/setup-msys2@v2
         with:
@@ -42,22 +43,33 @@ jobs:
           make clean
           make
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found after installing Inno Setup' }
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.ver.outputs.version }}" installer\WinToolboxLite.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Collect artifacts
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item build/WinToolboxLite.exe out/WinToolboxLite.exe
-          Get-ChildItem out | Format-Table Name, Length
+          Get-ChildItem dist | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
-          name: WinToolboxLite-${{ github.sha }}
-          path: out/WinToolboxLite.exe
+          name: WinToolboxLite-${{ steps.ver.outputs.version }}
+          path: dist/WinToolboxLite-Setup-*.exe
           if-no-files-found: error
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: out/WinToolboxLite.exe
+          files: dist/WinToolboxLite-Setup-*.exe
           generate_release_notes: true

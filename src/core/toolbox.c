@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include "core/toolbox.h"
 #include "core/tool.h"
+#include "core/config.h"
 #include "core/panel.h"
 #include "core/runner.h"
 #include "core/update.h"
@@ -106,16 +107,13 @@ static void DataDir(wchar_t *out, size_t cap)
     CreateDirectoryW(out, NULL);
 }
 
-/* %LOCALAPPDATA%\WinToolboxLite\tools\<id>, created if missing. */
+/* <program folder>\tools\<id>, created if missing. */
 static void ToolDir(const ToolSpec *s, wchar_t *out, size_t cap)
 {
-    wchar_t base[MAX_PATH] = L"";
+    wchar_t app[MAX_PATH];
     wchar_t tools[MAX_PATH];
-    SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base);
-    _snwprintf(out, cap - 1, L"%ls\\WinToolboxLite", base);
-    out[cap - 1] = L'\0';
-    CreateDirectoryW(out, NULL);
-    _snwprintf(tools, MAX_PATH - 1, L"%ls\\tools", out);
+    Config_AppDir(app, MAX_PATH);
+    _snwprintf(tools, MAX_PATH - 1, L"%ls\\tools", app);
     tools[MAX_PATH - 1] = L'\0';
     CreateDirectoryW(tools, NULL);
     _snwprintf(out, cap - 1, L"%ls\\%ls", tools, s->id);
@@ -177,7 +175,7 @@ static void CopyVersion(wchar_t *dst, size_t cap, const wchar_t *tag)
 
 static const ToolSpec *SpecAt(int i)
 {
-    return (i >= 0 && i < g_count) ? g_toolSpecs[i] : NULL;
+    return (i >= 0 && i < g_count) ? &g_toolSpecs[i] : NULL;
 }
 
 int Toolbox_ToolCount(void)
@@ -282,12 +280,12 @@ static DWORD WINAPI CheckWorker(LPVOID arg)
     int kind = (int)(INT_PTR)arg;
     if (kind == JOB_CHECK) {
         for (int i = 0; i < g_count; i++) {
-            const ToolSpec *s = g_toolSpecs[i];
+            const ToolSpec *s = &g_toolSpecs[i];
             g_check.ok[i] = Update_FetchLatest(s->repo, s->asset_name, s->asset_prefix,
                                                s->asset_suffix, &g_check.rel[i]);
         }
     } else {
-        g_check.selfOk = Update_FetchLatest(TOOLBOX_REPO, TOOLBOX_SELF_ASSET, NULL, NULL, &g_check.self);
+        g_check.selfOk = Update_FetchLatest(g_selfRepo, L"", g_selfAssetPrefix, g_selfAssetSuffix, &g_check.self);
     }
     PostMessageW(g_jobHost, WM_TOOLBOX_JOB_DONE, (WPARAM)kind, 0);
     return 0;
@@ -295,7 +293,7 @@ static DWORD WINAPI CheckWorker(LPVOID arg)
 
 static DWORD WINAPI InstallWorker(LPVOID arg)
 {
-    const ToolSpec *s = g_toolSpecs[(int)(INT_PTR)arg];
+    const ToolSpec *s = &g_toolSpecs[(int)(INT_PTR)arg];
     g_install.ok = Update_FetchLatest(s->repo, s->asset_name, s->asset_prefix, s->asset_suffix,
                                       &g_install.rel) &&
                    Update_DownloadFile(g_install.rel.downloadUrl, g_installExe);
@@ -326,7 +324,7 @@ static void PumpJobs(void)
     if (g_jobThread) return;
     for (int i = 0; i < g_count; i++) {
         if (!g_pendingInstall[i]) continue;
-        const ToolSpec *s = g_toolSpecs[i];
+        const ToolSpec *s = &g_toolSpecs[i];
         g_pendingInstall[i] = FALSE;
         Runner_Stop(s, &g_st[i].process, g_st[i].pid);
         ExePath(s, g_installExe, MAX_PATH);
@@ -489,12 +487,8 @@ void Toolbox_Refresh(void)
 
 static const ToolActionSpec *ActionAt(const ToolSpec *s, int n)
 {
-    int k = 0;
-    if (!s->actions) return NULL;
-    for (; s->actions[k].label; k++) {
-        if (k == n) return &s->actions[k];
-    }
-    return NULL;
+    if (n < 0 || n >= s->actionCount) return NULL;
+    return &s->actions[n];
 }
 
 static HMENU BuildToolMenu(int i)
@@ -514,7 +508,7 @@ static HMENU BuildToolMenu(int i)
     _snwprintf(line, 255, L"最新版本: %ls", Toolbox_LatestText(i));
     line[255] = L'\0';
     AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, line);
-    if (s->desc) AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, s->desc);
+    if (s->desc[0]) AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, s->desc);
     Toolbox_GetStatus(i, status, 160);
     AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, status);
     AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
@@ -531,9 +525,9 @@ static HMENU BuildToolMenu(int i)
         label[63] = L'\0';
         AppendMenuW(sub, MF_STRING, base + SLOT_INSTALL, label);
     }
-    if (running && s->actions && s->actions[0].label) {
+    if (running && s->actionCount > 0) {
         AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
-        for (int j = 0; j < TOOL_SLOTS - SLOT_ACTION && s->actions[j].label; j++) {
+        for (int j = 0; j < s->actionCount && j < TOOL_SLOTS - SLOT_ACTION; j++) {
             AppendMenuW(sub, MF_STRING, base + SLOT_ACTION + j, s->actions[j].label);
         }
     }
@@ -682,7 +676,7 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 static void LoadToolStates(void)
 {
     for (int i = 0; i < g_count; i++) {
-        const ToolSpec *s = g_toolSpecs[i];
+        const ToolSpec *s = &g_toolSpecs[i];
         wchar_t exe[MAX_PATH];
         ReadInstalled(s, g_st[i].installed, 32);
         ExePath(s, exe, MAX_PATH);
@@ -696,8 +690,12 @@ BOOL Toolbox_Init(HINSTANCE hInst)
 
     g_hInst = hInst;
     g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-    g_count = 0;
-    while (g_count < TOOLBOX_MAX_TOOLS && g_toolSpecs[g_count]) g_count++;
+    g_count = Config_Load();
+    if (g_count <= 0) {
+        MessageBoxW(NULL, L"找不到 tools.ini，请确认它与 WinToolboxLite.exe 位于同一目录。",
+                    TOOLBOX_NAME, MB_OK | MB_ICONERROR);
+        return FALSE;
+    }
     LoadToolStates();
 
     ZeroMemory(&wc, sizeof(wc));
@@ -716,7 +714,7 @@ BOOL Toolbox_Init(HINSTANCE hInst)
     if (AutostartEnabled()) AutostartSet(TRUE);   /* refresh the path if the exe moved */
 
     for (int i = 0; i < g_count; i++) {
-        if (Toolbox_IsInstalled(i) && ReadEnabled(g_toolSpecs[i])) {
+        if (Toolbox_IsInstalled(i) && ReadEnabled(&g_toolSpecs[i])) {
             Toolbox_SetRunning(i, TRUE);
         }
     }
@@ -744,7 +742,7 @@ void Toolbox_Shutdown(void)
     if (g_host) KillTimer(g_host, TIMER_REFRESH);
     Panel_Destroy();
     for (int i = 0; i < g_count; i++) {
-        Runner_Stop(g_toolSpecs[i], &g_st[i].process, g_st[i].pid);
+        Runner_Stop(&g_toolSpecs[i], &g_st[i].process, g_st[i].pid);
     }
     Tray_Remove();
     if (g_host) {
