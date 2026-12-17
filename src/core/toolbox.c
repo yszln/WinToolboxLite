@@ -87,6 +87,9 @@ static InstallResult g_install;
 static HANDLE g_jobThread;
 static HWND g_jobHost;
 static BOOL g_installing;
+static BOOL g_pendingInstall[TOOLBOX_MAX_TOOLS];
+static BOOL g_pendingCheck;
+static BOOL g_pendingSelf;
 static int g_jobTool;
 static wchar_t g_installExe[MAX_PATH];
 
@@ -227,6 +230,11 @@ void Toolbox_GetStatus(int i, wchar_t *buf, size_t cap)
 {
     if (!buf || cap == 0) return;
     buf[0] = L'\0';
+    if (g_pendingInstall[i]) {
+        _snwprintf(buf, cap - 1, L"排队中");
+        buf[cap - 1] = L'\0';
+        return;
+    }
     if (g_installing && i == g_jobTool) {
         _snwprintf(buf, cap - 1, L"下载安装中…");
         buf[cap - 1] = L'\0';
@@ -295,12 +303,11 @@ static DWORD WINAPI InstallWorker(LPVOID arg)
     return 0;
 }
 
-static BOOL StartJob(int kind, LPTHREAD_START_ROUTINE fn, int arg)
+static BOOL StartJob(LPTHREAD_START_ROUTINE fn, int arg)
 {
     if (g_jobThread) return FALSE;
     g_jobHost = g_host;
     g_jobThread = CreateThread(NULL, 0, fn, (LPVOID)(INT_PTR)arg, 0, NULL);
-    (void)kind;
     return g_jobThread != NULL;
 }
 
@@ -310,6 +317,35 @@ static void FinishJobThread(void)
         WaitForSingleObject(g_jobThread, INFINITE);
         CloseHandle(g_jobThread);
         g_jobThread = NULL;
+    }
+}
+
+/* Starts the next queued request, if no job is running. Requests never open a dialog while busy. */
+static void PumpJobs(void)
+{
+    if (g_jobThread) return;
+    for (int i = 0; i < g_count; i++) {
+        if (!g_pendingInstall[i]) continue;
+        const ToolSpec *s = g_toolSpecs[i];
+        g_pendingInstall[i] = FALSE;
+        Runner_Stop(s, &g_st[i].process, g_st[i].pid);
+        ExePath(s, g_installExe, MAX_PATH);
+        g_jobTool = i;
+        g_installing = TRUE;
+        if (!StartJob(InstallWorker, i)) {
+            g_installing = FALSE;
+            MessageBoxW(g_host, L"无法启动下载线程。", TOOLBOX_NAME, MB_OK | MB_ICONERROR);
+        }
+        return;
+    }
+    if (g_pendingCheck) {
+        g_pendingCheck = FALSE;
+        StartJob(CheckWorker, JOB_CHECK);
+        return;
+    }
+    if (g_pendingSelf) {
+        g_pendingSelf = FALSE;
+        StartJob(CheckWorker, JOB_SELF);
     }
 }
 
@@ -364,25 +400,15 @@ static void OnJobDone(int kind)
             MessageBoxW(g_host, L"下载或安装失败，请检查网络后重试。", TOOLBOX_NAME, MB_OK | MB_ICONERROR);
         }
     }
+    PumpJobs();
     Toolbox_Refresh();
 }
 
 void Toolbox_Install(int i)
 {
-    const ToolSpec *s = SpecAt(i);
-    if (!s) return;
-    if (g_jobThread) {
-        MessageBoxW(g_host, L"上一个操作还在进行中，请稍候。", TOOLBOX_NAME, MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    Runner_Stop(s, &g_st[i].process, g_st[i].pid);
-    ExePath(s, g_installExe, MAX_PATH);
-    g_jobTool = i;
-    g_installing = TRUE;
-    if (!StartJob(JOB_INSTALL, InstallWorker, i)) {
-        g_installing = FALSE;
-        MessageBoxW(g_host, L"无法启动下载线程。", TOOLBOX_NAME, MB_OK | MB_ICONERROR);
-    }
+    if (!SpecAt(i)) return;
+    g_pendingInstall[i] = TRUE;
+    PumpJobs();
     Toolbox_Refresh();
 }
 
@@ -394,18 +420,16 @@ void Toolbox_OpenTool(int i)
 
 void Toolbox_CheckUpdates(void)
 {
-    if (!StartJob(JOB_CHECK, CheckWorker, JOB_CHECK)) {
-        MessageBoxW(g_host, L"上一个操作还在进行中，请稍候。", TOOLBOX_NAME, MB_OK | MB_ICONINFORMATION);
-        return;
-    }
+    g_pendingCheck = TRUE;
+    PumpJobs();
     Toolbox_Refresh();
 }
 
 void Toolbox_CheckSelf(void)
 {
-    if (!StartJob(JOB_SELF, CheckWorker, JOB_SELF)) {
-        MessageBoxW(g_host, L"上一个操作还在进行中，请稍候。", TOOLBOX_NAME, MB_OK | MB_ICONINFORMATION);
-    }
+    g_pendingSelf = TRUE;
+    PumpJobs();
+    Toolbox_Refresh();
 }
 
 void Toolbox_ShowPanel(void)
