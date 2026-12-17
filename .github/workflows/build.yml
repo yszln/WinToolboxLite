@@ -1,0 +1,63 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches APP_VERSION
+        shell: pwsh
+        run: |
+          $m = Select-String -Path src/version.h -Pattern '#define\s+APP_VERSION\s+"([^"]+)"'
+          if (-not $m) { throw 'APP_VERSION not found in src/version.h' }
+          $v = $m.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME.TrimStart('v')
+            if ($tag -ne $v) { throw "Tag v$tag does not match APP_VERSION $v in src/version.h" }
+          }
+          Write-Host "APP_VERSION=$v"
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            make
+
+      - name: Build WinToolboxLite.exe
+        shell: msys2 {0}
+        run: |
+          make clean
+          make
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item build/WinToolboxLite.exe out/WinToolboxLite.exe
+          Get-ChildItem out | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinToolboxLite-${{ github.sha }}
+          path: out/WinToolboxLite.exe
+          if-no-files-found: error
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/WinToolboxLite.exe
+          generate_release_notes: true

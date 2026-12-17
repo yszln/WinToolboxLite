@@ -62,6 +62,35 @@ static NOTIFYICONDATAW g_nid;
 static BOOL g_trayAdded;
 static wchar_t g_tip[128];
 
+/* ---------- background jobs ----------
+ * Network work runs on one worker thread at a time. The worker writes only its own
+ * result struct and posts WM_TOOLBOX_JOB_DONE; the UI thread applies the result. */
+#define WM_TOOLBOX_JOB_DONE (WM_APP + 3)
+#define JOB_CHECK   1
+#define JOB_SELF    2
+#define JOB_INSTALL 3
+
+typedef struct CheckResult {
+    BOOL ok[TOOLBOX_MAX_TOOLS];
+    ReleaseInfo rel[TOOLBOX_MAX_TOOLS];
+    BOOL selfOk;
+    ReleaseInfo self;
+} CheckResult;
+
+typedef struct InstallResult {
+    BOOL ok;
+    ReleaseInfo rel;
+} InstallResult;
+
+static CheckResult g_check;
+static InstallResult g_install;
+static HANDLE g_jobThread;
+static HWND g_jobHost;
+static BOOL g_installing;
+static int g_jobTool;
+static wchar_t g_installExe[MAX_PATH];
+
+
 /* ---------- paths and settings ---------- */
 
 /* %APPDATA%\WinToolboxLite, created if missing. */
@@ -174,7 +203,7 @@ const wchar_t *Toolbox_LatestText(int i)
 {
     if (i < 0 || i >= g_count) return L"";
     if (g_st[i].checkFailed) return L"检查失败";
-    if (!g_st[i].latest[0]) return L"未检查";
+    if (!g_st[i].latest[0]) return (g_jobThread && !g_installing) ? L"检查中…" : L"未检查";
     return g_st[i].latest;
 }
 
@@ -198,6 +227,11 @@ void Toolbox_GetStatus(int i, wchar_t *buf, size_t cap)
 {
     if (!buf || cap == 0) return;
     buf[0] = L'\0';
+    if (g_installing && i == g_jobTool) {
+        _snwprintf(buf, cap - 1, L"下载安装中…");
+        buf[cap - 1] = L'\0';
+        return;
+    }
     if (!Toolbox_IsInstalled(i)) {
         _snwprintf(buf, cap - 1, L"未安装");
     } else if (Toolbox_IsRunning(i)) {
@@ -235,39 +269,120 @@ void Toolbox_SetRunning(int i, BOOL on)
     Toolbox_Refresh();
 }
 
+static DWORD WINAPI CheckWorker(LPVOID arg)
+{
+    int kind = (int)(INT_PTR)arg;
+    if (kind == JOB_CHECK) {
+        for (int i = 0; i < g_count; i++) {
+            const ToolSpec *s = g_toolSpecs[i];
+            g_check.ok[i] = Update_FetchLatest(s->repo, s->asset_name, s->asset_prefix,
+                                               s->asset_suffix, &g_check.rel[i]);
+        }
+    } else {
+        g_check.selfOk = Update_FetchLatest(TOOLBOX_REPO, TOOLBOX_SELF_ASSET, NULL, NULL, &g_check.self);
+    }
+    PostMessageW(g_jobHost, WM_TOOLBOX_JOB_DONE, (WPARAM)kind, 0);
+    return 0;
+}
+
+static DWORD WINAPI InstallWorker(LPVOID arg)
+{
+    const ToolSpec *s = g_toolSpecs[(int)(INT_PTR)arg];
+    g_install.ok = Update_FetchLatest(s->repo, s->asset_name, s->asset_prefix, s->asset_suffix,
+                                      &g_install.rel) &&
+                   Update_DownloadFile(g_install.rel.downloadUrl, g_installExe);
+    PostMessageW(g_jobHost, WM_TOOLBOX_JOB_DONE, (WPARAM)JOB_INSTALL, 0);
+    return 0;
+}
+
+static BOOL StartJob(int kind, LPTHREAD_START_ROUTINE fn, int arg)
+{
+    if (g_jobThread) return FALSE;
+    g_jobHost = g_host;
+    g_jobThread = CreateThread(NULL, 0, fn, (LPVOID)(INT_PTR)arg, 0, NULL);
+    (void)kind;
+    return g_jobThread != NULL;
+}
+
+static void FinishJobThread(void)
+{
+    if (g_jobThread) {
+        WaitForSingleObject(g_jobThread, INFINITE);
+        CloseHandle(g_jobThread);
+        g_jobThread = NULL;
+    }
+}
+
+static void OnJobDone(int kind)
+{
+    FinishJobThread();
+    if (kind == JOB_CHECK) {
+        for (int i = 0; i < g_count; i++) {
+            ToolState *st = &g_st[i];
+            if (g_check.ok[i]) {
+                CopyVersion(st->latest, 32, g_check.rel[i].tag);
+                wcsncpy(st->latestUrl, g_check.rel[i].downloadUrl, 511);
+                st->latestUrl[511] = L'\0';
+                st->checkFailed = FALSE;
+            } else {
+                st->latest[0] = L'\0';
+                st->checkFailed = TRUE;
+            }
+        }
+    } else if (kind == JOB_SELF) {
+        if (!g_check.selfOk) {
+            MessageBoxW(g_host, L"无法获取发布信息，请检查网络后重试。", TOOLBOX_NAME, MB_OK | MB_ICONWARNING);
+        } else if (Version_Compare(g_check.self.tag, TOOLBOX_VERSION_W) > 0) {
+            wchar_t text[512];
+            _snwprintf(text, 511, L"发现新版本 %ls（当前 v%ls）。\n是否打开发布页下载？",
+                       g_check.self.tag, TOOLBOX_VERSION_W);
+            text[511] = L'\0';
+            if (MessageBoxW(g_host, text, TOOLBOX_NAME, MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                ShellExecuteW(NULL, L"open", g_check.self.pageUrl, NULL, NULL, SW_SHOWNORMAL);
+            }
+        } else {
+            MessageBoxW(g_host, L"当前已是最新版本。", TOOLBOX_NAME, MB_OK | MB_ICONINFORMATION);
+        }
+    } else if (kind == JOB_INSTALL) {
+        int i = g_jobTool;
+        const ToolSpec *s = SpecAt(i);
+        ToolState *st = &g_st[i];
+        g_installing = FALSE;
+        if (s && g_install.ok) {
+            wchar_t ver[32];
+            CopyVersion(ver, 32, g_install.rel.tag);
+            wcsncpy(st->installed, ver, 31);
+            st->installed[31] = L'\0';
+            wcsncpy(st->latest, ver, 31);
+            st->latest[31] = L'\0';
+            wcsncpy(st->latestUrl, g_install.rel.downloadUrl, 511);
+            st->latestUrl[511] = L'\0';
+            st->checkFailed = FALSE;
+            WriteInstalled(s, ver);
+            if (Runner_Start(g_installExe, &st->process, &st->pid)) WriteEnabled(s, TRUE);
+        } else {
+            MessageBoxW(g_host, L"下载或安装失败，请检查网络后重试。", TOOLBOX_NAME, MB_OK | MB_ICONERROR);
+        }
+    }
+    Toolbox_Refresh();
+}
+
 void Toolbox_Install(int i)
 {
     const ToolSpec *s = SpecAt(i);
-    ToolState *st = &g_st[i];
-    ReleaseInfo rel;
-    wchar_t dir[MAX_PATH], exe[MAX_PATH], ver[32];
-
     if (!s) return;
-    if (!Update_FetchLatest(s->repo, s->asset_name, s->asset_prefix, s->asset_suffix, &rel)) {
-        MessageBoxW(g_host, L"无法获取发布信息，请检查网络后重试。", TOOLBOX_NAME, MB_OK | MB_ICONWARNING);
+    if (g_jobThread) {
+        MessageBoxW(g_host, L"上一个操作还在进行中，请稍候。", TOOLBOX_NAME, MB_OK | MB_ICONINFORMATION);
         return;
     }
-    Runner_Stop(s, &st->process, st->pid);
-
-    ToolDir(s, dir, MAX_PATH);
-    ExePath(s, exe, MAX_PATH);
-    if (!Update_DownloadFile(rel.downloadUrl, exe)) {
-        MessageBoxW(g_host, L"下载失败，文件未更新。", TOOLBOX_NAME, MB_OK | MB_ICONERROR);
-        Toolbox_Refresh();
-        return;
+    Runner_Stop(s, &g_st[i].process, g_st[i].pid);
+    ExePath(s, g_installExe, MAX_PATH);
+    g_jobTool = i;
+    g_installing = TRUE;
+    if (!StartJob(JOB_INSTALL, InstallWorker, i)) {
+        g_installing = FALSE;
+        MessageBoxW(g_host, L"无法启动下载线程。", TOOLBOX_NAME, MB_OK | MB_ICONERROR);
     }
-
-    CopyVersion(ver, 32, rel.tag);
-    wcsncpy(st->installed, ver, 31);
-    st->installed[31] = L'\0';
-    wcsncpy(st->latest, ver, 31);
-    st->latest[31] = L'\0';
-    wcsncpy(st->latestUrl, rel.downloadUrl, 511);
-    st->latestUrl[511] = L'\0';
-    st->checkFailed = FALSE;
-    WriteInstalled(s, ver);
-
-    if (Runner_Start(exe, &st->process, &st->pid)) WriteEnabled(s, TRUE);
     Toolbox_Refresh();
 }
 
@@ -277,44 +392,19 @@ void Toolbox_OpenTool(int i)
     if (s && Toolbox_IsRunning(i)) Runner_PostByName(s, g_st[i].pid, L"WinToolboxLite.Open");
 }
 
-static void CheckOne(int i)
-{
-    const ToolSpec *s = g_toolSpecs[i];
-    ToolState *st = &g_st[i];
-    ReleaseInfo rel;
-    if (Update_FetchLatest(s->repo, s->asset_name, s->asset_prefix, s->asset_suffix, &rel)) {
-        CopyVersion(st->latest, 32, rel.tag);
-        wcsncpy(st->latestUrl, rel.downloadUrl, 511);
-        st->latestUrl[511] = L'\0';
-        st->checkFailed = FALSE;
-    } else {
-        st->latest[0] = L'\0';
-        st->checkFailed = TRUE;
-    }
-}
-
 void Toolbox_CheckUpdates(void)
 {
-    for (int i = 0; i < g_count; i++) CheckOne(i);
+    if (!StartJob(JOB_CHECK, CheckWorker, JOB_CHECK)) {
+        MessageBoxW(g_host, L"上一个操作还在进行中，请稍候。", TOOLBOX_NAME, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
     Toolbox_Refresh();
 }
 
 void Toolbox_CheckSelf(void)
 {
-    ReleaseInfo rel;
-    if (!Update_FetchLatest(TOOLBOX_REPO, TOOLBOX_SELF_ASSET, NULL, NULL, &rel)) {
-        MessageBoxW(g_host, L"无法获取发布信息，请检查网络后重试。", TOOLBOX_NAME, MB_OK | MB_ICONWARNING);
-        return;
-    }
-    if (Version_Compare(rel.tag, TOOLBOX_VERSION_W) > 0) {
-        wchar_t text[512];
-        _snwprintf(text, 511, L"发现新版本 %ls（当前 v%ls）。\n是否打开发布页下载？", rel.tag, TOOLBOX_VERSION_W);
-        text[511] = L'\0';
-        if (MessageBoxW(g_host, text, TOOLBOX_NAME, MB_YESNO | MB_ICONINFORMATION) == IDYES) {
-            ShellExecuteW(NULL, L"open", rel.pageUrl, NULL, NULL, SW_SHOWNORMAL);
-        }
-    } else {
-        MessageBoxW(g_host, L"当前已是最新版本。", TOOLBOX_NAME, MB_OK | MB_ICONINFORMATION);
+    if (!StartJob(JOB_SELF, CheckWorker, JOB_SELF)) {
+        MessageBoxW(g_host, L"上一个操作还在进行中，请稍候。", TOOLBOX_NAME, MB_OK | MB_ICONINFORMATION);
     }
 }
 
@@ -545,6 +635,9 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_TOOLBOX_SHOWPANEL:
         Toolbox_ShowPanel();
         return 0;
+    case WM_TOOLBOX_JOB_DONE:
+        OnJobDone((int)wParam);
+        return 0;
     case WM_TIMER:
         if (wParam == TIMER_REFRESH) Toolbox_Refresh();
         return 0;
@@ -617,6 +710,12 @@ BOOL Toolbox_PreTranslate(MSG *msg)
 
 void Toolbox_Shutdown(void)
 {
+    /* Let a running download or check finish briefly, then stop the tools. */
+    if (g_jobThread) {
+        WaitForSingleObject(g_jobThread, 3000);
+        CloseHandle(g_jobThread);
+        g_jobThread = NULL;
+    }
     /* Stop tools without changing the saved choices, so they start again next time. */
     if (g_host) KillTimer(g_host, TIMER_REFRESH);
     Panel_Destroy();
